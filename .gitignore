@@ -1,0 +1,16 @@
+.env.local
+.env
+.venv/
+.runtime/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+frontend/node_modules/
+frontend/dist/
+.tools/
+*.log
+.DS_Store
+*.tsbuildinfo
+*.egg-info/
+docs/

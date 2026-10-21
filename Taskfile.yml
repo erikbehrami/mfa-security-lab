@@ -1,0 +1,43 @@
+version: "3"
+
+vars:
+  ROOT:
+    sh: pwd
+  PYTHON: "{{.ROOT}}/.venv/bin/python"
+  NPM: "{{.ROOT}}/.tools/node/bin/npm"
+
+tasks:
+  build:
+    desc: Validate, test, and build the complete local lab
+    cmds:
+      - test -x "{{.PYTHON}}" || (echo "Run ./bootstrap.sh first" && exit 1)
+      - "{{.PYTHON}} -m ruff check backend scripts"
+      - "{{.PYTHON}} -m pytest"
+      - "{{.PYTHON}} -m compileall -q backend scripts"
+      - cd frontend && PATH="{{.ROOT}}/.tools/node/bin:$PATH" "{{.NPM}}" run typecheck
+      - cd frontend && PATH="{{.ROOT}}/.tools/node/bin:$PATH" "{{.NPM}}" run test -- --run
+      - cd frontend && PATH="{{.ROOT}}/.tools/node/bin:$PATH" "{{.NPM}}" run build
+
+  start:
+    desc: Build and start all local MFA lab services in the background
+    deps: [build]
+    cmds:
+      - "{{.PYTHON}} scripts/start.py"
+
+  stop:
+    desc: Stop local services and preserve the private database
+    cmds:
+      - test -x "{{.PYTHON}}" || (echo "Run ./bootstrap.sh first" && exit 1)
+      - "{{.PYTHON}} scripts/stop.py"
+
+  totp:
+    desc: Generate the current four-digit TOTP for a synthetic lab account
+    cmds:
+      - test -x "{{.PYTHON}}" || (echo "Run ./bootstrap.sh first" && exit 1)
+      - '"{{.PYTHON}}" scripts/totp.py {{.CLI_ARGS}}'
+
+  clean:
+    desc: Stop services and remove the private database and build artifacts
+    cmds:
+      - test -x "{{.PYTHON}}" || (echo "Run ./bootstrap.sh first" && exit 1)
+      - "{{.PYTHON}} scripts/clean.py"
