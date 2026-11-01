@@ -19,7 +19,8 @@ from .settings import get_settings
 
 router = APIRouter(prefix="/api/lab")
 settings = get_settings()
-RP = "http://rp.localhost:8000"
+# Server-to-server calls use a loopback IP (no *.localhost DNS dependency).
+RP = settings.rp_internal_url
 PROFILE_IDS = ("baseline-weak", "hardened")
 _condition_lock = threading.Lock()
 
@@ -176,7 +177,8 @@ def _register_target_handoff(
         )
     response.raise_for_status()
     ticket = response.json()["ticket"]
-    return f"{RP}/api/internal/lab/session-handoff/{ticket}"
+    # The handoff link is opened in a browser, so it uses the browser-facing origin.
+    return f"{settings.rp_origin}/api/internal/lab/session-handoff/{ticket}"
 
 
 

@@ -39,7 +39,12 @@ def _attach_frontend(app: FastAPI) -> None:
 
 rp_app = _base_app(
     "MFA Security Lab - Target Application",
-    ["http://rp.localhost:8000", "http://lab.localhost:8001"],
+    [
+        "http://rp.localhost:8000",
+        "http://lab.localhost:8001",
+        "http://127.0.0.1:8000",
+        "http://127.0.0.1:8001",
+    ],
 )
 rp_app.include_router(rp_router)
 rp_app.include_router(push_router)
@@ -50,7 +55,7 @@ from .experiment_api import router as experiment_router  # noqa: E402
 
 lab_app = _base_app(
     "MFA Security Lab - Security Lab",
-    ["http://lab.localhost:8001"],
+    ["http://lab.localhost:8001", "http://127.0.0.1:8001"],
 )
 lab_app.include_router(experiment_router)
 _attach_frontend(lab_app)

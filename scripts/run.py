@@ -1,234 +1,161 @@
 #!/usr/bin/env python3
-import atexit
-import fcntl
+"""Foreground supervisor for the MFA Security Lab (Windows / macOS / Linux).
+
+Starts the Target app (port 8000) and the Security Lab (port 8001). The default
+database is a local SQLite file under ``.runtime`` so no external services are
+required. Set ``MFA_LAB_DATABASE_URL`` to a ``postgresql+psycopg://`` URL to use
+PostgreSQL instead (its server binaries must be installed).
+
+Run directly for a foreground session (Ctrl+C to stop):
+
+    .venv/Scripts/python scripts/run.py      # Windows
+    .venv/bin/python scripts/run.py          # macOS / Linux
+"""
+from __future__ import annotations
+
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / ".runtime"
-PGDATA = RUNTIME / "postgres"
-PGSOCKET = RUNTIME / "pgsocket"
-LOGS = RUNTIME / "logs"
-PIDS = RUNTIME / "pids"
-ENV_FILE = ROOT / ".env.local"
-SENTINEL = RUNTIME / ".mfa-lab-runtime"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import _common as c  # noqa: E402
 
-def load_env() -> dict[str, str]:
-    env = os.environ.copy()
-    for line in ENV_FILE.read_text().splitlines():
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            env[key] = value
-    env["PYTHONPATH"] = str(ROOT / "backend")
-    return env
+SERVICES = (
+    ("rp_app", "mfa_lab.apps:rp_app", "8000"),
+    ("lab_app", "mfa_lab.apps:lab_app", "8001"),
+)
 
-stopped = False
-
-ENV = load_env()
-PG_BIN = Path(ENV["MFA_LAB_PG_BIN"])
-PG_PORT = ENV.get("MFA_LAB_PG_PORT", "55432")
 children: list[subprocess.Popen[bytes]] = []
-postgres_started = False
-supervisor_lock: object | None = None
+_postgres_dir: Path | None = None
+_stopped = False
 
 
-def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        command, cwd=ROOT, env=ENV, check=check, stdout=subprocess.PIPE
-    )
+def _run(cmd: list[str], env: dict[str, str], *, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=c.ROOT, env=env, check=check, stdout=subprocess.PIPE)
 
 
-def postgres_is_active() -> bool:
-    if not (PGDATA / "PG_VERSION").exists():
-        return False
-    status = run(
-        [str(PG_BIN / "pg_ctl"), "-D", str(PGDATA), "status"],
-        check=False,
-    )
-    return status.returncode == 0
+def _init_sqlite(env: dict[str, str]) -> None:
+    # Create tables in-process; create_all is idempotent and backend-agnostic.
+    from mfa_lab import models  # noqa: F401
+    from mfa_lab.database import Base, engine
+
+    Base.metadata.create_all(engine)
 
 
-def start_postgres() -> None:
-    global postgres_started
-    run(
-        [
-            str(PG_BIN / "pg_ctl"),
-            "-D",
-            str(PGDATA),
-            "-l",
-            str(LOGS / "postgres.log"),
-            "-o",
-            f"-p {PG_PORT} -k {PGSOCKET} -h 127.0.0.1",
-            "start",
-            "-w",
-        ]
-    )
-    postgres_started = True
+def _init_postgres(env: dict[str, str]) -> None:
+    global _postgres_dir
+    pg_bin = Path(env.get("MFA_LAB_PG_BIN", str(c.ROOT)))
+    port = env.get("MFA_LAB_PG_PORT", "55432")
+    pgdata = c.RUNTIME / "postgres"
+    exe = ".exe" if sys.platform == "win32" else ""
 
+    def pg(tool: str) -> str:
+        return str(pg_bin / f"{tool}{exe}")
 
-def acquire_supervisor_lock() -> None:
-    global supervisor_lock
-    PIDS.mkdir(parents=True, exist_ok=True)
-    lock = (PIDS / "supervisor.lock").open("a+")
-    try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        raise SystemExit(
-            "MFA Security Lab is already running. Stop it first with: task stop"
-        ) from None
-    supervisor_lock = lock
-
-
-def initialize_database() -> None:
-    global postgres_started
-    RUNTIME.mkdir(exist_ok=True)
-    LOGS.mkdir(exist_ok=True)
-    PIDS.mkdir(exist_ok=True)
-    PGSOCKET.mkdir(exist_ok=True)
-    SENTINEL.touch(exist_ok=True)
-
-    if not (PGDATA / "PG_VERSION").exists():
-        run(
-            [
-                str(PG_BIN / "initdb"),
-                "-D",
-                str(PGDATA),
-                "--username=mfa_lab_owner",
-                "--auth=trust",
-                "--encoding=UTF8",
-                "--no-locale",
-            ]
-        )
-
-    if not postgres_is_active():
-        start_postgres()
-
-    exists = run(
-        [
-            str(PG_BIN / "psql"),
-            "-h",
-            str(PGSOCKET),
-            "-p",
-            PG_PORT,
-            "-U",
-            "mfa_lab_owner",
-            "-d",
-            "postgres",
-            "-tAc",
-            "SELECT 1 FROM pg_database WHERE datname='mfa_lab'",
-        ],
-        check=False,
-    )
+    if not (pgdata / "PG_VERSION").exists():
+        _run([pg("initdb"), "-D", str(pgdata), "--username=mfa_lab_owner",
+              "--auth=trust", "--encoding=UTF8", "--no-locale"], env)
+    status = _run([pg("pg_ctl"), "-D", str(pgdata), "status"], env, check=False)
+    if status.returncode != 0:
+        _run([pg("pg_ctl"), "-D", str(pgdata), "-l", str(c.LOGS / "postgres.log"),
+              "-o", f"-p {port} -h 127.0.0.1", "start", "-w"], env)
+    _postgres_dir = pgdata
+    exists = _run([pg("psql"), "-h", "127.0.0.1", "-p", port, "-U", "mfa_lab_owner",
+                   "-d", "postgres", "-tAc",
+                   "SELECT 1 FROM pg_database WHERE datname='mfa_lab'"], env, check=False)
     if exists.stdout.decode().strip() != "1":
-        run(
-            [
-                str(PG_BIN / "createdb"),
-                "-h",
-                str(PGSOCKET),
-                "-p",
-                PG_PORT,
-                "-U",
-                "mfa_lab_owner",
-                "mfa_lab",
-            ]
-        )
-
-    run([str(ROOT / ".venv/bin/python"), "-m", "alembic", "upgrade", "head"])
-    seed = run([str(ROOT / ".venv/bin/python"), "-m", "mfa_lab.seed"])
-    print(seed.stdout.decode(), end="")
+        _run([pg("createdb"), "-h", "127.0.0.1", "-p", port, "-U", "mfa_lab_owner",
+              "mfa_lab"], env)
+    _run([str(c.venv_python()), "-m", "alembic", "upgrade", "head"], env)
 
 
-def stop() -> None:
-    global stopped
-    if stopped:
+def initialize_database(env: dict[str, str]) -> None:
+    from mfa_lab.settings import get_settings
+
+    if get_settings().database_url.startswith("postgresql"):
+        _init_postgres(env)
+    else:
+        _init_sqlite(env)
+    from mfa_lab.seed import seed
+
+    seed()
+
+
+def stop(*_args: object) -> None:
+    global _stopped
+    if _stopped:
         return
-    stopped = True
-
+    _stopped = True
     for child in reversed(children):
         if child.poll() is None:
             child.terminate()
-    deadline = time.time() + 5
+    deadline = time.time() + 6
     for child in reversed(children):
         if child.poll() is None:
             try:
                 child.wait(timeout=max(0.1, deadline - time.time()))
             except subprocess.TimeoutExpired:
                 child.kill()
-    if postgres_started:
-        run(
-            [str(PG_BIN / "pg_ctl"), "-D", str(PGDATA), "stop", "-m", "fast", "-w"],
-            check=False,
-        )
-    pid_file = PIDS / "supervisor.pid"
-    if pid_file.exists():
+    if _postgres_dir is not None:
+        env = c.load_env()
+        pg_bin = Path(env.get("MFA_LAB_PG_BIN", str(c.ROOT)))
+        exe = ".exe" if sys.platform == "win32" else ""
+        subprocess.run([str(pg_bin / f"pg_ctl{exe}"), "-D", str(_postgres_dir),
+                        "stop", "-m", "fast", "-w"], cwd=c.ROOT, env=env, check=False)
+    if c.SUPERVISOR_PID.exists():
         try:
-            owner_pid = int(pid_file.read_text().strip())
-        except ValueError:
-            owner_pid = None
-        if owner_pid == os.getpid():
-            pid_file.unlink()
-
-
-def handle_signal(signum: int, frame: object) -> None:
-    del signum, frame
-    stop()
-    raise SystemExit(0)
+            if int(c.SUPERVISOR_PID.read_text().strip()) == os.getpid():
+                c.SUPERVISOR_PID.unlink()
+        except (ValueError, OSError):
+            pass
 
 
 def main() -> None:
-    acquire_supervisor_lock()
-    initialize_database()
-    (PIDS / "supervisor.pid").write_text(str(os.getpid()))
-    atexit.register(stop)
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
+    c.ensure_dirs()
+    if c.ports_in_use():
+        raise SystemExit("MFA Security Lab (or another service) is already using port "
+                         "8000/8001. Stop it first (task stop).")
 
-    services = [
-        ("rp_app", "mfa_lab.apps:rp_app", "8000"),
-        ("lab_app", "mfa_lab.apps:lab_app", "8001"),
-    ]
-    for name, app, port in services:
-        log = (LOGS / f"{name}.log").open("ab")
-        child = subprocess.Popen(
-            [
-                str(ROOT / ".venv/bin/python"),
-                "-m",
-                "uvicorn",
-                app,
-                "--host",
-                "::1",
-                "--port",
-                port,
-                "--no-access-log",
-            ],
-            cwd=ROOT,
-            env=ENV,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        children.append(child)
+    env = c.load_env()
+    initialize_database(env)
+    c.SUPERVISOR_PID.write_text(str(os.getpid()))
+
+    import atexit
+
+    atexit.register(stop)
+    signal.signal(signal.SIGINT, lambda *_: (stop(), sys.exit(0)))
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: (stop(), sys.exit(0)))
+
+    for name, app, port in SERVICES:
+        log = (c.LOGS / f"{name}.log").open("ab")
+        children.append(subprocess.Popen(
+            [str(c.venv_python()), "-m", "uvicorn", app,
+             "--host", "127.0.0.1", "--port", port, "--no-access-log"],
+            cwd=c.ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+        ))
 
     print()
     print("MFA Security Lab is running locally:")
-    print("  Target:  http://rp.localhost:8000")
-    print("  Lab:     http://lab.localhost:8001")
-    print("Stop from another terminal with: task stop")
+    print("  Target:  http://rp.localhost:8000   (or http://127.0.0.1:8000)")
+    print("  Lab:     http://lab.localhost:8001   (or http://127.0.0.1:8001)")
+    print("Stop with Ctrl+C, or from another terminal: task stop")
     print()
 
-    while True:
-        for child in children:
-            code = child.poll()
-            if code is not None:
-                raise RuntimeError(f"A service exited unexpectedly with code {code}")
-        if not postgres_is_active():
-            print("PostgreSQL stopped unexpectedly; restarting the private database.")
-            start_postgres()
-        time.sleep(0.5)
+    try:
+        while True:
+            for child in children:
+                code = child.poll()
+                if code is not None:
+                    raise RuntimeError(f"A service exited unexpectedly with code {code}. "
+                                       f"See {c.LOGS}.")
+            time.sleep(0.5)
+    finally:
+        stop()
 
 
 if __name__ == "__main__":

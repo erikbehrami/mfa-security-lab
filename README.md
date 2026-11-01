@@ -37,7 +37,6 @@ This is a research and educational lab, not a production identity platform.
 - `backend/` — Python backend logic for authentication flows, lab logic, experiments, and session handling
 - `frontend/` — local web frontend used to simulate the target app and security lab interface
 - `scripts/` — helper scripts for bootstrap, local startup, cleanup, and TOTP generation
-- `artifacts/results/` — local output area for experiment artifacts
 - `.env.example` — example environment template for local configuration
 - `Taskfile.yml` — common local commands used to build, start, stop, and validate the lab
 
@@ -50,83 +49,85 @@ The lab combines a local backend service and a web frontend to simulate:
 - phishing and attack handoff scenarios
 - result collection and comparison
 
-The backend uses local configuration values and a PostgreSQL socket setup for the private lab database, while the frontend presents the lab workflow in a browser for demonstration and testing.
+By default the backend stores data in a local SQLite file under `.runtime/`, so no database server is required. The frontend presents the lab workflow in a browser. PostgreSQL is optional (see Configuration).
+
+The lab runs on **Windows, macOS, and Linux**.
 
 ## Prerequisites
 
-Before running the project locally, make sure you have:
 - Python 3.12+
-- PostgreSQL 16 or compatible binaries (`initdb`, `pg_ctl`, `createdb`)
-- `task` installed on your system
-- a local shell environment with internet access for initial dependency bootstrap
+- Node.js 20.19+ (22+ recommended) with npm
+- A Chromium-based browser or Firefox (they resolve `*.localhost` to loopback)
+- Optional: [`task`](https://taskfile.dev) for the `task ...` shortcuts
+- Optional: PostgreSQL 16 binaries, only if you prefer PostgreSQL over SQLite
 
 ## Quick start
 
-From the project root:
+**Windows (PowerShell), from the project root:**
 
-1. Bootstrap the environment:
-   ```bash
-   ./bootstrap.sh
-   ```
+```powershell
+.\bootstrap.ps1                       # or:  py -3.12 bootstrap.py
+.venv\Scripts\python scripts\run.py   # start the lab (Ctrl+C to stop)
+```
 
-2. Validate the project:
-   ```bash
-   task build
-   ```
+**macOS / Linux:**
 
-3. Start the local lab:
-   ```bash
-   task start
-   ```
+```bash
+./bootstrap.sh                        # or:  python3 bootstrap.py
+.venv/bin/python scripts/run.py       # start the lab (Ctrl+C to stop)
+```
 
-4. Stop the lab when finished:
-   ```bash
-   task stop
-   ```
+Then open:
+- Target app: http://rp.localhost:8000
+- Security lab: http://lab.localhost:8001
 
-5. Clean local runtime state if needed:
-   ```bash
-   task clean
-   ```
+(If `*.localhost` does not resolve in your environment, use http://127.0.0.1:8000 and http://127.0.0.1:8001.)
+
+### With `task` (optional, any OS)
+
+```bash
+task bootstrap   # install dependencies
+task build       # lint, test, typecheck, build
+task start       # start in the background
+task stop        # stop
+task clean       # stop services and remove runtime and build artifacts
+```
 
 ## Configuration
 
-Create a local environment file from the example:
+The bootstrap step writes a local `.env.local` for you; `.env.example` documents every setting. Important settings:
+- `MFA_LAB_ROOT` — project root path
+- `MFA_LAB_DATABASE_URL` — leave unset for the default local SQLite file under `.runtime/`; set a `postgresql+psycopg://...` URL to use PostgreSQL instead
+- `MFA_LAB_PROFILE` — active security profile (`baseline-weak` or `hardened`)
+- `MFA_LAB_LAB_SECRET` — local lab control token / keyed-hash secret
 
-```bash
-cp .env.example .env.local
+### Using PostgreSQL instead of SQLite (optional)
+
+Install PostgreSQL 16, then set in `.env.local`:
+
+```
+MFA_LAB_DATABASE_URL=postgresql+psycopg://mfa_lab_owner@127.0.0.1:55432/mfa_lab
+MFA_LAB_PG_BIN=/usr/lib/postgresql/16/bin   # Windows: C:\Program Files\PostgreSQL\16\bin
+MFA_LAB_PG_PORT=55432
 ```
 
-Update the values for your machine if needed. The bootstrap script creates the local `.env.local` automatically, but you can review and edit it if required.
-
-Important settings include:
-- project root path
-- database URL and PostgreSQL socket path
-- local relying party origin and identifier
-- lab secret
-- selected security profile
+The runtime will provision a private cluster over TCP loopback on first start.
 
 ## Useful commands
 
+Without `task`, call the scripts with the virtualenv Python
+(`.venv\Scripts\python` on Windows, `.venv/bin/python` on macOS/Linux):
+
 ```bash
-# bootstrap project dependencies and local runtime setup
-./bootstrap.sh
-
-# run validation checks and type/test/build verification
-task build
-
-# start the local lab environment
-task start
-
-# stop the lab safely
-task stop
-
-# generate TOTP for a synthetic lab user
-task totp -- username
-
-# clean runtime artifacts and reset local state
-task clean
+python bootstrap.py                 # install dependencies, write .env.local, build frontend
+.venv/bin/python scripts/run.py     # start all services in the foreground (Ctrl+C to stop)
+.venv/bin/python scripts/start.py   # start in the background
+.venv/bin/python scripts/stop.py    # stop background services
+.venv/bin/python scripts/totp.py    # print the current 4-digit TOTP for the default victim
+.venv/bin/python scripts/clean.py   # stop services and remove runtime and build artifacts
 ```
+
+With `task`: `task bootstrap`, `task build`, `task start`, `task stop`, `task totp -- --secret <BASE32>`, `task clean`.
 
 ## Local workflow
 
