@@ -957,7 +957,7 @@ function SecurityLab() {
               {scenario === "totp_bruteforce" && <option value="compare">Compare both</option>}
             </select>
           </label>
-          <button disabled={busy || Boolean(pendingRun)} onClick={() => void (scenario === "otp_phishing" ? startPhishing() : runAutomated())}>
+          <button disabled={busy || (scenario === "otp_phishing" && Boolean(pendingRun))} onClick={() => void (scenario === "otp_phishing" ? startPhishing() : runAutomated())}>
             {scenario === "otp_phishing"
               ? "Start controlled relay"
               : scenario === "totp_bruteforce"
